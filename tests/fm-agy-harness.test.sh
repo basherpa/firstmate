@@ -530,7 +530,15 @@ case "${1:-}" in
     done
     if [ -n "$literal" ]; then
       case "$literal" in
-        ". '"*"'") staged=${literal#". '"}; staged=${staged%"'"}; [ ! -f "$staged" ] || literal=$(cat "$staged") ;;
+        ". '"*"'")
+          staged=${literal#". '"}; staged=${staged%"'"}
+          if [ -f "$staged" ]; then
+            literal=$(cat "$staged")
+            if [ "${FM_FAKE_AGY_EXECUTE:-0}" = 1 ]; then
+              printf '%s\n' "$staged" > "$FM_FAKE_AGY_STATE.staged"
+            fi
+          fi
+          ;;
       esac
       case "$literal" in
         *--prompt-interactive*)
@@ -544,6 +552,10 @@ case "${1:-}" in
       *' Enter '*)
         case "$state" in
           launched)
+            if [ "${FM_FAKE_AGY_EXECUTE:-0}" = 1 ]; then
+              bash -c '. "$1"' fake-pane "$(cat "$FM_FAKE_AGY_STATE.staged")" || exit 1
+              [ -s "$FM_FAKE_AGY_STATE.submitted" ] || exit 1
+            fi
             if fake_path_trusted; then
               printf 'busy\n' > "$FM_FAKE_AGY_STATE"
             elif [ "${FM_FAKE_AGY_RACE:-0}" = 1 ]; then
@@ -572,14 +584,25 @@ SH
 set -u
 if [ "${1:-}" = models ]; then
   if [ "${FM_FAKE_AGY_MODELS_FAIL:-0}" = 1 ]; then exit 3; fi
-  if [ "${FM_FAKE_AGY_MODELS_HANG:-0}" = 1 ]; then cat > /dev/null; sleep 30; exit 0; fi
+  if [ "${FM_FAKE_AGY_MODELS_HANG:-0}" = 1 ]; then
+    printf 'started\n' > "$FM_FAKE_AGY_STATE.models"
+    cat > /dev/null
+    sleep 30
+    printf 'finished\n' >> "$FM_FAKE_AGY_STATE.models"
+    exit 0
+  fi
   printf 'gemini-3.8-flash-high\tGemini 3.8 Flash (High)\n'
   printf 'gemini-3.8-flash-medium\tGemini 3.8 Flash (Medium)\n'
   printf 'gemini-3.8-flash-low\tGemini 3.8 Flash (Low)\n'
   exit 0
 fi
-echo "fake agy must never execute" >&2
-exit 9
+[ "${FM_FAKE_AGY_EXECUTE:-0}" = 1 ] || exit 9
+printf '%s\0' "$0" "$@" > "$FM_FAKE_AGY_STATE.argv"
+printf 'launched\n' >> "$FM_FAKE_AGY_STATE.events"
+if [ "${1:-}" = --prompt-interactive ] && [ "$#" -ge 2 ]; then
+  printf '%s' "$2" > "$FM_FAKE_AGY_STATE.submitted"
+  printf 'auto-submitted\n' >> "$FM_FAKE_AGY_STATE.events"
+fi
 SH
   chmod +x "$fakebin/agy"
   fm_fake_exit0 "$fakebin" treehouse gh-axi gh
@@ -639,41 +662,96 @@ run_agy_spawn() {
     FM_FAKE_TMUX_CALL_LOG="$case_dir/tmux-calls.log" \
     FM_FAKE_AGY_STATE="$case_dir/agy.state" \
     FM_FAKE_AGY_SETTINGS="$home/.gemini/antigravity-cli/settings.json" \
+    FM_FAKE_AGY_EXECUTE="${FM_FAKE_AGY_EXECUTE:-0}" \
     FM_FAKE_AGY_MODELS_FAIL="${FM_FAKE_AGY_MODELS_FAIL:-0}" \
     FM_FAKE_AGY_MODELS_HANG="${FM_FAKE_AGY_MODELS_HANG:-0}" \
     FM_FAKE_AGY_IGNORE_TRUST="${FM_FAKE_AGY_IGNORE_TRUST:-0}" \
     FM_FAKE_AGY_ASSUME_TRUSTED="${FM_FAKE_AGY_ASSUME_TRUSTED:-0}" \
     FM_FAKE_AGY_RACE="${FM_FAKE_AGY_RACE:-0}" \
     FM_FAKE_AGY_ANSWER="${FM_FAKE_AGY_ANSWER:-works}" \
-    FM_AGY_READY_POLLS=4 FM_AGY_POLL_INTERVAL=0 FM_AGY_MODELS_TIMEOUT=${FM_AGY_MODELS_TIMEOUT:-1} \
+    FM_AGY_READY_POLLS=4 FM_AGY_POLL_INTERVAL=0 FM_AGY_MODELS_TIMEOUT=${FM_AGY_MODELS_TIMEOUT:-15} \
     PATH="$fakebin:$BASE_PATH" \
     "$SPAWN" "$id" "$proj" --harness agy --mode no-mistakes --yolo off "$@" 2>&1
 }
 
 test_agy_launch_carries_the_brief_with_model_effort_and_autonomy() {
-  local id rec out rc launch meta
+  local id rec out rc launch meta brief prompt
   id="agy-launch-z1-$$"
   rec=$(make_agy_spawn_case launch "$id")
   read_agy_spawn_record "$rec"
-  out=$(run_agy_spawn "$CASE_DIR" "$HOME_DIR" "$PROJ_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$id" \
+  brief="$HOME_DIR/data/$id/brief.md"
+  # shellcheck disable=SC2016 # the prompt must preserve substitution syntax literally
+  printf '\n%s\n' 'Keep this literal: --mode accept-edits and $(echo changed).' >> "$brief"
+  out=$(FM_FAKE_AGY_EXECUTE=1 run_agy_spawn "$CASE_DIR" "$HOME_DIR" "$PROJ_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$id" \
     --model gemini-3.8-flash-low --effort low)
   rc=$?
-  expect_code 0 "$rc" "agy spawn with a listed model should succeed"
+  expect_code 0 "$rc" "agy spawn with a listed model should succeed: $out"
+  prompt=$("$ROOT/bin/fm-operational-input.sh" encode launch-brief < "$HOME_DIR/data/$id/launch-brief.md")
+  assert_contains "$prompt" "$(cat "$brief")" "the encoded launch brief dropped the task text"
+  printf '%s\0' "$FAKEBIN_DIR/agy" --prompt-interactive "$prompt" \
+    --model gemini-3.8-flash-low --effort low --dangerously-skip-permissions > "$CASE_DIR/expected.argv"
+  cmp -s "$CASE_DIR/expected.argv" "$CASE_DIR/agy.state.argv" || fail "fake agy did not receive the stock argv unchanged"
+  [ "$(cat "$CASE_DIR/agy.state.submitted")" = "$prompt" ] || fail "fake agy did not auto-submit the exact brief"
+  [ "$(cat "$CASE_DIR/agy.state.events")" = $'launched\nauto-submitted' ] || fail "the brief did not auto-submit after launch"
+  [ "$(count_enter_sends "$CASE_DIR/tmux-calls.log")" -eq 1 ] || fail "the brief required an extra Enter"
   launch=$(cat "$CASE_DIR/launch.log")
-  assert_contains "$launch" "$FAKEBIN_DIR/agy" "agy launch did not pin the resolved absolute binary"
-  assert_contains "$launch" "--prompt-interactive" "agy launch did not carry the brief via --prompt-interactive"
-  assert_contains "$launch" "--model 'gemini-3.8-flash-low'" "agy launch did not carry the requested model"
-  assert_contains "$launch" "--effort 'low'" "agy launch did not carry the requested effort"
-  assert_contains "$launch" "--dangerously-skip-permissions" "agy launch omitted unattended autonomy"
   assert_contains "$launch" "env -u CLAUDECODE" "agy launch did not clear the inherited launcher marker"
-  assert_not_contains "$launch" "__AGYBIN__" "agy launch left its binary placeholder unsubstituted"
-  assert_not_contains "$launch" "__MODELFLAG__" "agy launch left its model placeholder unsubstituted"
-  assert_not_contains "$launch" "__BRIEF__" "agy launch left its brief placeholder unsubstituted"
   meta="$HOME_DIR/state/$id.meta"
   assert_grep 'harness=agy' "$meta" "agy meta did not record its harness"
   assert_grep 'model=gemini-3.8-flash-low' "$meta" "agy meta did not record its model"
   assert_grep 'effort=low' "$meta" "agy meta did not record its effort"
-  pass "fm-spawn: agy launch carries brief, model, effort, and autonomy with cleared markers"
+  pass "fm-spawn: fake agy receives stock Full Access argv unchanged and auto-submits the exact brief"
+}
+
+test_agy_launch_guard_refuses_bad_resolved_argv() {
+  local drill id rec out rc bash_env
+  for drill in missing conflicting unrecognized brief-only; do
+    id="agy-guard-$drill-$$"
+    rec=$(make_agy_spawn_case "guard-$drill" "$id")
+    read_agy_spawn_record "$rec"
+    bash_env="$CASE_DIR/alter-stock-argv.bash"
+    # Alter the fixture's stock argument records at resolution, before the
+    # real guard checks them. Never inspect or modify the spawn script source.
+    cat > "$bash_env" <<'SH'
+printf() {
+  if [ "${1:-}" = '%s\n' ] && [ "${2:-}" = __AGYBIN__ ]; then
+    builtin printf '%s\n' "$FM_FAKE_AGY_DRILL" > "$FM_FAKE_AGY_STATE.injected"
+    case "$FM_FAKE_AGY_DRILL" in
+    missing | brief-only) builtin printf '%s\n' "${@:2:$#-2}" ;;
+    conflicting) builtin printf '%s\n' "${@:2}" --mode accept-edits ;;
+    unrecognized) builtin printf '%s\n' "$FAKE_OTHER_AGY" "${@:3}" ;;
+    esac
+  else
+    builtin printf "$@"
+  fi
+}
+SH
+    if [ "$drill" = brief-only ]; then
+      printf '\n%s\n' '--dangerously-skip-permissions' >> "$HOME_DIR/data/$id/brief.md"
+    fi
+    rc=0
+    out=$(BASH_ENV="$bash_env" FM_FAKE_AGY_DRILL="$drill" FAKE_OTHER_AGY="$FAKEBIN_DIR/other-agy" \
+      FM_FAKE_AGY_EXECUTE=1 run_agy_spawn "$CASE_DIR" "$HOME_DIR" "$PROJ_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$id") || rc=$?
+    [ "$(cat "$CASE_DIR/agy.state.injected")" = "$drill" ] || fail "$drill: stock argument fixture did not apply"
+    expect_code 1 "$rc" "$drill: spawn accepted invalid Antigravity argv: $out"
+    assert_contains "$out" 'agy requires the resolved stock launch' "$drill: incorrect refusal"
+    assert_not_contains "$(cat "$CASE_DIR/tmux-calls.log")" 'new-window' "$drill: created a launch endpoint"
+    [ ! -s "$CASE_DIR/launch.log" ] && [ ! -e "$CASE_DIR/agy.state.argv" ] || fail "$drill: reached the fake launcher"
+    pass "fm-spawn: agy refuses $drill Full Access evidence before launch"
+  done
+}
+
+test_agy_raw_launch_refuses() {
+  local id rec out rc=0
+  id="agy-raw-$$"
+  rec=$(make_agy_spawn_case raw "$id")
+  read_agy_spawn_record "$rec"
+  out=$(run_agy_spawn "$CASE_DIR" "$HOME_DIR" "$PROJ_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$id" \
+    --harness 'agy --prompt-interactive hello --dangerously-skip-permissions') || rc=$?
+  expect_code 1 "$rc" "a raw agy invocation cannot establish the stock launch: $out"
+  assert_contains "$out" 'raw Antigravity launch is unrecognized' "raw launch refusal lacked its diagnostic"
+  [ ! -s "$CASE_DIR/launch.log" ] || fail "a raw agy command reached the fake launcher"
+  pass "fm-spawn: agy rejects a raw launch even with the Full Access flag"
 }
 
 test_agy_effort_xhigh_is_recorded_but_omitted() {
@@ -721,18 +799,16 @@ test_agy_unreachable_listing_launches_unvalidated() {
 }
 
 test_agy_hung_listing_is_cut_off_and_launches() {
-  local id rec out rc started elapsed
+  local id rec out rc
   id="agy-hanglisting-z8-$$"
   rec=$(make_agy_spawn_case hanglisting "$id")
   read_agy_spawn_record "$rec"
   rc=0
-  started=$(date +%s)
-  out=$(FM_FAKE_AGY_MODELS_HANG=1 run_agy_spawn "$CASE_DIR" "$HOME_DIR" "$PROJ_DIR" "$WT_DIR" \
+  out=$(FM_FAKE_AGY_MODELS_HANG=1 FM_AGY_MODELS_TIMEOUT=5 run_agy_spawn "$CASE_DIR" "$HOME_DIR" "$PROJ_DIR" "$WT_DIR" \
     "$FAKEBIN_DIR" "$id" --model gemini-3.8-flash-low) || rc=$?
-  elapsed=$(( $(date +%s) - started ))
   expect_code 0 "$rc" "a hung model listing must not block the spawn"
-  [ "$elapsed" -lt 20 ] || fail "the model probe was not cut off by its bound (took ${elapsed}s)"
-  assert_contains "$out" "did not answer within 1s" "a hung listing launched without its timeout notice"
+  [ "$(cat "$CASE_DIR/agy.state.models")" = started ] || fail "the model probe must start and be cut off before it finishes"
+  assert_contains "$out" "did not answer within 5s" "a hung listing launched without its timeout notice"
   [ -s "$CASE_DIR/launch.log" ] || fail "a hung listing produced no launch command"
   assert_contains "$(cat "$CASE_DIR/launch.log")" "--model 'gemini-3.8-flash-low'" \
     "a hung listing dropped the requested model instead of launching it unvalidated"
@@ -740,18 +816,16 @@ test_agy_hung_listing_is_cut_off_and_launches() {
 }
 
 test_agy_zero_model_timeout_is_clamped_to_the_default_bound() {
-  local id rec out rc started elapsed
+  local id rec out rc
   id="agy-zerobound-z14-$$"
   rec=$(make_agy_spawn_case zerobound "$id")
   read_agy_spawn_record "$rec"
   rc=0
-  started=$(date +%s)
   out=$(FM_FAKE_AGY_MODELS_HANG=1 FM_AGY_MODELS_TIMEOUT=0 \
     run_agy_spawn "$CASE_DIR" "$HOME_DIR" "$PROJ_DIR" "$WT_DIR" \
     "$FAKEBIN_DIR" "$id" --model gemini-3.8-flash-low) || rc=$?
-  elapsed=$(( $(date +%s) - started ))
   expect_code 0 "$rc" "a hung listing with a zero bound must not block the spawn"
-  [ "$elapsed" -lt 25 ] || fail "a zero model bound disabled the deadline (took ${elapsed}s)"
+  [ "$(cat "$CASE_DIR/agy.state.models")" = started ] || fail "a zero model bound must still cut off the probe before it finishes"
   assert_contains "$out" "did not answer within 15s" \
     "a zero model bound was not clamped to the documented default"
   [ -s "$CASE_DIR/launch.log" ] || fail "a zero model bound produced no launch command"
@@ -954,6 +1028,8 @@ test_herdr_shell_first_with_live_registry_stays_live
 test_herdr_lone_unregistered_pane_is_agent_free
 test_herdr_malformed_and_failed_reads_stay_unknown
 test_agy_launch_carries_the_brief_with_model_effort_and_autonomy
+test_agy_launch_guard_refuses_bad_resolved_argv
+test_agy_raw_launch_refuses
 test_agy_effort_xhigh_is_recorded_but_omitted
 test_agy_unlisted_model_refuses_before_pane_creation
 test_agy_unreachable_listing_launches_unvalidated

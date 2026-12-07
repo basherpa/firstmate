@@ -606,7 +606,6 @@
 #     __COMMANDCODEMOD__ --mod and --mod-option arguments of the busy-state mod
 #     __CORTEXBIN__ resolved Cortex Code executable
 #     __CORTEXPLUGIN__ private per-task Cortex plugin directory with lifecycle hooks
-#     __AGYBIN__    resolved, agy-verified executable for an agy launch
 #     __OPENCODEBIN__ quoted concrete opencode executable path resolved from PATH -
 #                  the same binary the version-gate probe reads, so the recorded
 #                  major can never describe a different executable than the pane
@@ -662,6 +661,8 @@
 # only after a TUI readiness gate, then a delivery-confirmation gate - the same
 # launch-then-send shape as kimi. Its busy state is a screen-scrape fallback like
 # grok. rovo is crewmate/scout only and is refused for --secondmate, like muse.
+# agy requires the stock launch argv with --dangerously-skip-permissions.
+# Raw Antigravity invocations and unrecognized argv are refused before launch.
 # agy installs no per-task worker hook; its brief rides the launch command, and a
 # fresh worktree or secondmate home would park it on a folder-trust dialog, so the
 # spawn pre-registers the worktree or secondmate home in agy's own trust store
@@ -2833,6 +2834,66 @@ agy_model_validate() {  # <agy-bin> <model>
   return 1
 }
 
+# Validate the resolved stock shape. The brief occupies one deferred argument;
+# only the final option can establish Full Access. Unknown options, including
+# alternate permission modes, are outside the verified adapter contract.
+agy_launch_argv_is_stock() {
+  [ "${1:-}" = "$AGY_BIN" ] && [ "${2:-}" = --prompt-interactive ] &&
+    [ "${3:-}" = __AGYBRIEF_ARG__ ] || return 1
+  shift 3
+  if [ "${1:-}" = --model ]; then
+    case "${2:-}" in '' | -*) return 1 ;; esac
+    shift 2
+  fi
+  if [ "${1:-}" = --effort ]; then
+    case "${2:-}" in low | medium | high) ;; *) return 1 ;; esac
+    shift 2
+  fi
+  [ "$#" -eq 1 ] && [ "$1" = --dangerously-skip-permissions ]
+}
+
+agy_resolve_launch_argv() {  # <stock-template> <model> <effort>
+  local token model=$2 effort=$3
+  AGY_LAUNCH_ARGV=()
+  while IFS= read -r token; do
+    case "$token" in
+    __AGYBIN__) AGY_LAUNCH_ARGV+=("$AGY_BIN") ;;
+    __MODELFLAG__)
+      if [ -n "$model" ] && [ "$model" != default ]; then
+        AGY_LAUNCH_ARGV+=(--model "$model")
+      fi
+      ;;
+    __EFFORTFLAG__)
+      # agy only accepts low|medium|high. Keep the other efforts in metadata.
+      case "$effort" in low | medium | high) AGY_LAUNCH_ARGV+=(--effort "$effort") ;; esac
+      ;;
+    *) AGY_LAUNCH_ARGV+=("$token") ;;
+    esac
+  done <<<"$1"
+  agy_launch_argv_is_stock "${AGY_LAUNCH_ARGV[@]}" || {
+    echo 'error: agy requires the resolved stock launch with exactly one --dangerously-skip-permissions option; missing or unrecognized arguments refused' >&2
+    return 1
+  }
+}
+
+# Stage the same checked words through the pane's shell. At the verified
+# prompt position, the operational encoder supplies one quoted word at launch.
+agy_render_launch() {  # <quoted-encoder-path> <quoted-brief-path>
+  local arg index=0
+  printf 'env -u CLAUDECODE -u PI_CODING_AGENT -u GROK_AGENT -u FM_PI_HARNESS'
+  for arg in "${AGY_LAUNCH_ARGV[@]}"; do
+    if [ "$index" -eq 2 ]; then
+      printf ' "%s"' "\$($1 encode launch-brief < $2)"
+    else
+      case "$arg" in
+      --prompt-interactive | --model | --effort | --dangerously-skip-permissions) printf ' %s' "$arg" ;;
+      *) printf ' %s' "$(shell_quote "$arg")" ;;
+      esac
+    fi
+    index=$((index + 1))
+  done
+}
+
 # kiro pre-launch model validation. `kiro-cli chat --agent-engine v2
 # --list-models -f json` (kiro-cli 2.21.4) prints
 # {"models":[{"model_id":"<id>",...}],"default_model":"auto"} for the account's
@@ -3063,7 +3124,7 @@ launch_template() {
   # TUI), so bin/fm-harness.sh must not read an agy worker as its launcher.
   # agy exposes no hook surface, so busy state is a rendered-tail fallback
   # (bin/fm-busy-lib.sh) and nothing is armed below.
-  agy) printf '%s' 'env -u CLAUDECODE -u PI_CODING_AGENT -u GROK_AGENT -u FM_PI_HARNESS __AGYBIN__ --prompt-interactive "$(__OPINPUT__ encode launch-brief < __BRIEF__)" __MODELFLAG____EFFORTFLAG__--dangerously-skip-permissions' ;;
+  agy) printf '%s\n' __AGYBIN__ --prompt-interactive __AGYBRIEF_ARG__ __MODELFLAG__ __EFFORTFLAG__ --dangerously-skip-permissions ;;
   # kiro (Kiro CLI, V2 engine): a positional prompt starts the supervised
   # interactive session and auto-submits the brief (verified: a positional
   # brief submitted itself with no extra Enter, kiro-cli 2.21.4). --agent-engine
@@ -3263,6 +3324,12 @@ case "$ARG3" in
       ;;
     esac
   done
+  case "$HARNESS" in
+  agy | antigravity)
+    echo 'error: raw Antigravity launch is unrecognized; use --harness agy for the verified stock Full Access launch' >&2
+    exit 1
+    ;;
+  esac
   ;;
 '')
   # No explicit harness: resolve from config. A secondmate AGENT launches on the
@@ -3543,7 +3610,9 @@ if [ "$HARNESS" = omp ]; then
   omp_model_validate "$OMP_BIN" "$MODEL" "$OMP_PROFILE_PIN" || exit 1
 fi
 if [ "$HARNESS" = agy ]; then
+  agy_resolve_launch_argv "$LAUNCH" "$MODEL" "$EFFORT" || exit 1
   agy_model_validate "$AGY_BIN" "$MODEL" || exit 1
+  LAUNCH=
 fi
 # polytoken's model validation composes firstmate's model and effort axes into
 # the launch model reference (bin/fm-polytoken-lib.sh owns the reasoning): the
@@ -3866,7 +3935,7 @@ model_flag_for_harness() {
     [ "$oc_major" = 1 ] || return 0
     printf -- '--model %s ' "$(shell_quote "$model")"
     ;;
-  claude | codex | pi | pi-signed | grok | kimi | cursor | gemini | muse | rovo | omp | agy | devin | commandcode | cortex | kiro)
+  claude | codex | pi | pi-signed | grok | kimi | cursor | gemini | muse | rovo | omp | devin | commandcode | cortex | kiro)
     printf -- '--model %s ' "$(shell_quote "$model")"
     ;;
   # polytoken encodes reasoning effort inside the model reference, so the
@@ -3917,13 +3986,6 @@ effort_flag_for_harness() {
     # value (record-and-omit).
     case "$effort" in
     low | medium | high | max) printf -- '--effort %s ' "$(shell_quote "$effort")" ;;
-    esac
-    ;;
-  agy)
-    # agy 1.2.0 --effort accepts exactly low|medium|high, so xhigh and max are
-    # omitted rather than passed as known-bad values (record-and-omit).
-    case "$effort" in
-    low | medium | high) printf -- '--effort %s ' "$(shell_quote "$effort")" ;;
     esac
     ;;
   kiro)
@@ -7778,7 +7840,6 @@ cortex)
   LAUNCH=${LAUNCH//__CORTEXBIN__/"$(shell_quote "$CORTEX_BIN")"}
   LAUNCH=${LAUNCH//__CORTEXPLUGIN__/"$(shell_quote "$STATE_REAL/$ID.cortex-plugin")"}
   ;;
-agy) LAUNCH=${LAUNCH//__AGYBIN__/"$(shell_quote "$AGY_BIN")"} ;;
 opencode)
   # The resolved absolute path probed for the version gate above, so the pane
   # runs exactly the binary whose major was recorded. An unresolved executable
@@ -7831,6 +7892,9 @@ case "$LAUNCH" in
   LAUNCH=${LAUNCH//__CLAUDEADDDIRS__/$CLAUDE_ADD_DIRS}
   ;;
 esac
+if [ "$HARNESS" = agy ]; then
+  LAUNCH=$(agy_render_launch "$sq_opinput" "$sq_brief")
+fi
 case "$HARNESS" in
 claude | codex | opencode | pi | pi-signed | grok | kimi | gemini | muse | rovo | agy | devin | commandcode | cortex | kiro | hermes)
   LAUNCH="env -u CURSOR_AGENT -u CURSOR_INVOKED_AS -u GEMINI_CLI $LAUNCH"
